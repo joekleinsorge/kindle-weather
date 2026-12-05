@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.26
 
-FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/go:latest@sha256:7587e9368da2f2abbb2e569e5b4d364b69c4e53bddd735c89ecd63146cd0b6ae AS builder
+FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/go:latest@sha256:f18cf5f42bedcccfba7ee3ec854c3ab34087c174fcccfaa383a65890313f8c28 AS builder
 
 ARG TARGETARCH
 WORKDIR /src
