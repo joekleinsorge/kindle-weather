@@ -2,17 +2,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"os"
-	"strings"
-	"sync"
 	"time"
-
-	"github.com/patrickmn/go-cache"
 )
 
 const (
@@ -32,21 +24,7 @@ const (
 	surfWindMatchWindow         = 90 * time.Minute
 	surfAPITimeout              = 3 * time.Second
 	surfMaxStaleAge             = 6 * time.Hour
-
-	surfCacheKey       = "forecast"
-	surfLatestCacheKey = "latest-successful"
 )
-
-var (
-	surfAPIURL    = surfAPIURLDefault
-	surfCache     = cache.New(30*time.Minute, time.Hour)
-	surfRefreshMu sync.Mutex
-)
-
-type surfCacheEntry struct {
-	Forecast  SurfForecast
-	FetchedAt time.Time
-}
 
 type SurfForecast struct {
 	Hourly SurfHourlyForecast `json:"hourly"`
@@ -67,107 +45,31 @@ type SurfWindow struct {
 	WindSpeed  float64
 }
 
-func configureSurfRuntime(cleanup time.Duration) {
-	surfAPIURL = strings.TrimSpace(os.Getenv("SURF_API_URL"))
-	if surfAPIURL == "" {
-		surfAPIURL = surfAPIURLDefault
-	}
-	surfCache = cache.New(parseEnvDurationSeconds("SURF_CACHE_EXPIRATION", 30*time.Minute), cleanup)
-}
-
-func getSurfForecast(ctx context.Context) (SurfForecast, error) {
-	snapshot, err := getSurfSnapshot(ctx, time.Now())
-	return snapshot.Data, err
-}
-
-func getSurfSnapshot(ctx context.Context, now time.Time) (SurfSnapshot, error) {
-	if cachedData, found := surfCache.Get(surfCacheKey); found {
-		cacheRequestsTotal.WithLabelValues("surf", "hit").Inc()
-		entry := cachedData.(surfCacheEntry)
-		return SurfSnapshot{Data: entry.Forecast, FetchedAt: entry.FetchedAt}, nil
-	}
-
-	surfRefreshMu.Lock()
-	defer surfRefreshMu.Unlock()
-	if cachedData, found := surfCache.Get(surfCacheKey); found {
-		cacheRequestsTotal.WithLabelValues("surf", "hit_after_wait").Inc()
-		entry := cachedData.(surfCacheEntry)
-		return SurfSnapshot{Data: entry.Forecast, FetchedAt: entry.FetchedAt}, nil
-	}
-
-	forecast, err := fetchSurfForecast(ctx)
-	if err != nil {
-		apiRequestErrors.WithLabelValues("surf").Inc()
-		if cachedData, found := surfCache.Get(surfLatestCacheKey); found {
-			entry := cachedData.(surfCacheEntry)
-			localNow := now.In(easternLocation())
-			if now.Sub(entry.FetchedAt) > surfMaxStaleAge || !sameDate(entry.FetchedAt.In(easternLocation()), localNow) {
-				return SurfSnapshot{}, err
-			}
-			logJSON(logEntry{
-				Timestamp: now.Format(time.RFC3339),
-				Level:     "WARN",
-				Message:   fmt.Sprintf("Using cached surf data after refresh failure: %v", err),
-			})
-			cacheRequestsTotal.WithLabelValues("surf", "stale").Inc()
-			return SurfSnapshot{Data: entry.Forecast, FetchedAt: entry.FetchedAt, Stale: true}, nil
-		}
-		return SurfSnapshot{}, err
-	}
-	cacheRequestsTotal.WithLabelValues("surf", "miss").Inc()
-
-	entry := surfCacheEntry{Forecast: forecast, FetchedAt: now}
-	surfCache.Set(surfCacheKey, entry, cache.DefaultExpiration)
-	surfCache.Set(surfLatestCacheKey, entry, cache.NoExpiration)
-	return SurfSnapshot{Data: forecast, FetchedAt: now}, nil
-}
-
-func fetchSurfForecast(ctx context.Context) (SurfForecast, error) {
-	apiRequestsTotal.WithLabelValues("surf").Inc()
-	requestStarted := time.Now()
-	defer func() { apiRequestDuration.WithLabelValues("surf").Observe(time.Since(requestStarted).Seconds()) }()
-	if strings.TrimSpace(surfAPIURL) == "" {
-		return SurfForecast{}, fmt.Errorf("surf API URL is not configured")
-	}
-
-	requestContext, cancel := context.WithTimeout(ctx, surfAPITimeout)
+func fetchSurfForecast(ctx context.Context, _ time.Time) (SurfForecast, error) {
+	ctx, cancel := context.WithTimeout(ctx, surfAPITimeout)
 	defer cancel()
-
-	req, err := http.NewRequestWithContext(requestContext, http.MethodGet, surfAPIURL, nil)
-	if err != nil {
-		return SurfForecast{}, &APIError{URL: surfAPIURL, Operation: "build surf request", Err: err}
-	}
-	req.Header.Set("User-Agent", "kindle-weather/1.0")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return SurfForecast{}, &APIError{URL: surfAPIURL, Operation: "GET surf data", Err: err}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return SurfForecast{}, &APIError{URL: surfAPIURL, Operation: "GET surf data", Err: fmt.Errorf("status code %d", resp.StatusCode)}
-	}
-
 	var forecast SurfForecast
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAPIResponseBytes)).Decode(&forecast); err != nil {
-		return SurfForecast{}, &APIError{URL: surfAPIURL, Operation: "decode surf data", Err: err}
+	if _, err := getJSON(ctx, httpClient, "surf", "surf", surfAPIURL, &forecast); err != nil {
+		return SurfForecast{}, err
 	}
 	if usableSurfHours(forecast.Hourly) == 0 {
 		return SurfForecast{}, &APIError{URL: surfAPIURL, Operation: "validate surf data", Err: fmt.Errorf("no complete hourly forecasts")}
 	}
-
 	return forecast, nil
+}
+
+// surfFallbackUsable serves a cached forecast for at most six hours and never
+// past the day it was fetched.
+func surfFallbackUsable(fetchedAt, now time.Time) bool {
+	return now.Sub(fetchedAt) <= surfMaxStaleAge && easternDate(fetchedAt) == easternDate(now)
 }
 
 func usableSurfHours(hourly SurfHourlyForecast) int {
 	return min(len(hourly.Time), len(hourly.WaveHeight), len(hourly.WaveDirection), len(hourly.WavePeriod))
 }
 
-func isGoodSurfToday(forecast SurfForecast, weather WeatherData, now time.Time) bool {
-	return bestSurfWindow(forecast, weather, now) != nil
-}
-
+// bestSurfWindow returns the longest run of surfable daylight hours left
+// today, preferring longer wave periods between equal runs.
 func bestSurfWindow(forecast SurfForecast, weather WeatherData, now time.Time) *SurfWindow {
 	loc := surfLocation(weather)
 	localNow := now.In(loc)
@@ -175,31 +77,25 @@ func bestSurfWindow(forecast SurfForecast, weather WeatherData, now time.Time) *
 	if localNow.After(sunset) {
 		return nil
 	}
-
 	windowStart := localNow
 	if windowStart.Before(sunrise) {
 		windowStart = sunrise
 	}
 
 	var windows []SurfWindow
-	for i := 0; i < usableSurfHours(forecast.Hourly); i++ {
-		forecastTime := time.Unix(forecast.Hourly.Time[i], 0).In(loc)
+	hourly := forecast.Hourly
+	for i := 0; i < usableSurfHours(hourly); i++ {
+		forecastTime := time.Unix(hourly.Time[i], 0).In(loc)
 		if !sameDate(forecastTime, localNow) || forecastTime.Before(windowStart) || !forecastTime.Before(sunset) {
 			continue
 		}
-		if !isSurfableWave(
-			forecast.Hourly.WaveHeight[i],
-			forecast.Hourly.WavePeriod[i],
-			forecast.Hourly.WaveDirection[i],
-		) {
+		if !isSurfableWave(hourly.WaveHeight[i], hourly.WavePeriod[i], hourly.WaveDirection[i]) {
 			continue
 		}
-
 		windSpeed, windDirection, ok := nearestWind(weather, forecastTime)
 		if !ok || !isSurfableWind(windSpeed, windDirection) {
 			continue
 		}
-
 		windowEnd := forecastTime.Add(time.Hour)
 		if windowEnd.After(sunset) {
 			windowEnd = sunset
@@ -207,17 +103,15 @@ func bestSurfWindow(forecast SurfForecast, weather WeatherData, now time.Time) *
 		candidate := SurfWindow{
 			Start:      forecastTime,
 			End:        windowEnd,
-			WaveHeight: forecast.Hourly.WaveHeight[i],
-			WavePeriod: forecast.Hourly.WavePeriod[i],
+			WaveHeight: hourly.WaveHeight[i],
+			WavePeriod: hourly.WavePeriod[i],
 			WindSpeed:  windSpeed,
 		}
-		if len(windows) > 0 && forecastTime.Sub(windows[len(windows)-1].End) <= 30*time.Minute {
-			current := &windows[len(windows)-1]
+		if n := len(windows); n > 0 && forecastTime.Sub(windows[n-1].End) <= 30*time.Minute {
+			current := &windows[n-1]
 			current.End = candidate.End
 			if candidate.WavePeriod > current.WavePeriod {
-				current.WaveHeight = candidate.WaveHeight
-				current.WavePeriod = candidate.WavePeriod
-				current.WindSpeed = candidate.WindSpeed
+				current.WaveHeight, current.WavePeriod, current.WindSpeed = candidate.WaveHeight, candidate.WavePeriod, candidate.WindSpeed
 			}
 			continue
 		}
@@ -229,8 +123,8 @@ func bestSurfWindow(forecast SurfForecast, weather WeatherData, now time.Time) *
 	}
 	best := windows[0]
 	for _, window := range windows[1:] {
-		if window.End.Sub(window.Start) > best.End.Sub(best.Start) ||
-			(window.End.Sub(window.Start) == best.End.Sub(best.Start) && window.WavePeriod > best.WavePeriod) {
+		length, bestLength := window.End.Sub(window.Start), best.End.Sub(best.Start)
+		if length > bestLength || (length == bestLength && window.WavePeriod > best.WavePeriod) {
 			best = window
 		}
 	}
@@ -258,34 +152,29 @@ func isSurfableWind(speed float64, direction int) bool {
 	return direction >= surfMinOffshoreWindDegrees && direction <= surfMaxOffshoreWindDegrees
 }
 
+// nearestWind finds the OpenWeather wind reading closest to target, within
+// ninety minutes.
 func nearestWind(weather WeatherData, target time.Time) (float64, int, bool) {
 	bestDifference := time.Duration(math.MaxInt64)
 	var bestSpeed float64
 	var bestDirection int
-
 	consider := func(timestamp int64, speed float64, direction int) {
-		if timestamp == 0 {
-			return
-		}
-		difference := time.Unix(timestamp, 0).Sub(target).Abs()
-		if difference < bestDifference {
-			bestDifference = difference
-			bestSpeed = speed
-			bestDirection = direction
+		if difference := time.Unix(timestamp, 0).Sub(target).Abs(); timestamp != 0 && difference < bestDifference {
+			bestDifference, bestSpeed, bestDirection = difference, speed, direction
 		}
 	}
-
 	consider(weather.Current.Dt, weather.Current.WindSpeed, weather.Current.WindDeg)
 	for _, hour := range weather.Hourly {
 		consider(hour.Dt, hour.WindSpeed, hour.WindDeg)
 	}
-
 	if bestDifference > surfWindMatchWindow {
 		return 0, 0, false
 	}
 	return bestSpeed, bestDirection, true
 }
 
+// surfLocation is the forecast's own time zone. Without a time zone database
+// it is a fixed zone at the offset OpenWeather reported.
 func surfLocation(weather WeatherData) *time.Location {
 	if weather.Timezone != "" {
 		if loc, err := time.LoadLocation(weather.Timezone); err == nil {

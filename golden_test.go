@@ -112,8 +112,9 @@ func TestRenderedDashboardMatchesGolden(t *testing.T) {
 				t.Fatal(err)
 			}
 			clock = func() time.Time { return scenario.now }
+			mux := newMux()
 			if scenario.outage {
-				handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+				mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 				scenario.down.Store(true)
 				// Cache lifetimes are whole seconds of real time.
 				time.Sleep(1100 * time.Millisecond)
@@ -122,11 +123,7 @@ func TestRenderedDashboardMatchesGolden(t *testing.T) {
 			for _, target := range []string{"/", "/?h", "/?section=tides&refresh=1", "/?h&section=rain", "/dashboard.svg", "/dashboard.svg?h"} {
 				recorder := httptest.NewRecorder()
 				request := httptest.NewRequest(http.MethodGet, target, nil)
-				if strings.HasPrefix(target, "/dashboard.svg") {
-					dashboardSVGHandler(recorder, request)
-				} else {
-					handler(recorder, request)
-				}
+				mux.ServeHTTP(recorder, request)
 				got := describeResponse(recorder)
 				name := strings.NewReplacer("/", "", "?", "_", "&", "_", "=", "-", ".", "-").Replace(target)
 				if name == "" {

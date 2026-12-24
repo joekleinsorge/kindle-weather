@@ -19,7 +19,7 @@ func TestForecastDetails(t *testing.T) {
 	forecast := SurfForecast{Hourly: SurfHourlyForecast{
 		Time: []int64{now.Add(time.Hour).Unix()}, WaveHeight: []float64{3}, WavePeriod: []float64{9}, WaveDirection: []float64{90},
 	}}
-	populateDetails(&view, DashboardSnapshot{Weather: WeatherSnapshot{Data: weather}, Surf: SurfSnapshot{Data: forecast}}, now)
+	populateDetails(&view, DashboardSnapshot{Weather: snapshot[WeatherData]{Data: weather}, Surf: snapshot[SurfForecast]{Data: forecast}}, now)
 	if len(view.RainHours) != 1 || view.RainHours[0].Chance != "65%" || view.RainHours[0].Amount != "0.10 in" {
 		t.Fatalf("rain details = %+v", view.RainHours)
 	}

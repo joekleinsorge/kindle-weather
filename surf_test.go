@@ -59,8 +59,8 @@ func TestIsGoodSurfToday(t *testing.T) {
 				WaveDirection: []float64{tt.direction},
 			}}
 
-			if got := isGoodSurfToday(forecast, weather, now); got != tt.want {
-				t.Fatalf("isGoodSurfToday() = %v; want %v", got, tt.want)
+			if got := bestSurfWindow(forecast, weather, now) != nil; got != tt.want {
+				t.Fatalf("bestSurfWindow() found a window = %v; want %v", got, tt.want)
 			}
 		})
 	}
@@ -88,8 +88,8 @@ func TestIsGoodSurfToday_IgnoresTomorrowAndPastDaylight(t *testing.T) {
 		WaveDirection: []float64{90},
 	}}
 
-	if isGoodSurfToday(forecast, weather, now) {
-		t.Fatal("isGoodSurfToday() = true after today's daylight window")
+	if bestSurfWindow(forecast, weather, now) != nil {
+		t.Fatal("bestSurfWindow() found a window after today's daylight window")
 	}
 }
 
@@ -110,7 +110,7 @@ func TestFetchSurfForecast(t *testing.T) {
 	surfAPIURL = server.URL
 	httpClient = server.Client()
 
-	forecast, err := fetchSurfForecast(context.Background())
+	forecast, err := fetchSurfForecast(context.Background(), time.Now())
 	if err != nil {
 		t.Fatalf("fetchSurfForecast() error = %v", err)
 	}
@@ -136,7 +136,7 @@ func TestFetchSurfForecast_RejectsIncompleteData(t *testing.T) {
 	surfAPIURL = server.URL
 	httpClient = server.Client()
 
-	if _, err := fetchSurfForecast(context.Background()); err == nil {
+	if _, err := fetchSurfForecast(context.Background(), time.Now()); err == nil {
 		t.Fatal("fetchSurfForecast() expected validation error")
 	}
 }

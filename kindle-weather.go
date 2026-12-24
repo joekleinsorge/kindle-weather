@@ -14,11 +14,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/patrickmn/go-cache"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -34,35 +32,31 @@ import (
 const (
 	secretMountPath        = "/etc/secrets"
 	weatherAPIURLTemplate  = "https://api.openweathermap.org/data/3.0/onecall?lat=29.65&lon=-81.20&exclude=minutely&appid=%s&units=imperial"
-	noaaAPIURLTemplate     = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=predictions&application=NOS.COOPS.TAC.WL&datum=MLLW&station=8720218&time_zone=lst_ldt&units=english&interval=hilo&format=json&date=today"
+	noaaAPIURLDefault      = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=predictions&application=NOS.COOPS.TAC.WL&datum=MLLW&station=8720218&time_zone=lst_ldt&units=english&interval=hilo&format=json&date=today"
 	spacedevsAPIURLDefault = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?location__ids=27&format=json"
-	tideCacheKeyLatest     = "latest-successful"
-	weatherCacheKeyLatest  = "latest-successful"
-	tideAPIMaxAttempts     = 3
 	maxAPIResponseBytes    = 2 << 20
-	maxWeatherStaleAge     = 6 * time.Hour
 )
 
 //go:embed templates/*
 var templatesFS embed.FS
 
 var (
-	weatherAPIURL       string
-	noaaAPIURL          string
-	spacedevsAPIURL     string
-	weatherCache        *cache.Cache
-	tideCache           *cache.Cache
-	launchCache         *cache.Cache
-	httpClient          *http.Client
-	weatherHTTPClient   *http.Client
-	launchHTTPClient    *http.Client
-	tmpl                *template.Template
-	svgTmpl             *template.Template
-	autoRefresh         time.Duration
+	tmpl    = template.Must(template.ParseFS(templatesFS, "templates/index.html"))
+	svgTmpl = template.Must(template.ParseFS(templatesFS, "templates/dashboard.svg"))
+
+	weatherAPIURL   string
+	noaaAPIURL      = noaaAPIURLDefault
+	spacedevsAPIURL = spacedevsAPIURLDefault
+	surfAPIURL      = surfAPIURLDefault
+	upstream        = newUpstream()
+
+	httpClient = &http.Client{Timeout: 8 * time.Second, Transport: otelhttp.NewTransport(http.DefaultTransport)}
+	// OpenWeather requires its API key in the URL query. Keep that request out
+	// of automatic HTTP client tracing so query parameters cannot reach traces.
+	weatherHTTPClient   = &http.Client{Timeout: 8 * time.Second, Transport: http.DefaultTransport}
+	launchHTTPClient    = &http.Client{Timeout: 2 * time.Second, Transport: otelhttp.NewTransport(http.DefaultTransport)}
+	autoRefresh         = 30 * time.Minute
 	enableRocketPreview bool
-	weatherRefreshMu    sync.Mutex
-	tideRefreshMu       sync.Mutex
-	launchRefreshMu     sync.Mutex
 
 	httpRequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "http_requests_total",
@@ -119,43 +113,6 @@ type logEntry struct {
 	IP        string `json:"ip,omitempty"`
 }
 
-func init() {
-	httpClient = &http.Client{
-		Timeout:   8 * time.Second,
-		Transport: otelhttp.NewTransport(http.DefaultTransport),
-	}
-	// OpenWeather requires its API key in the URL query. Keep that request out
-	// of automatic HTTP client tracing so query parameters cannot reach traces.
-	weatherHTTPClient = &http.Client{
-		Timeout:   8 * time.Second,
-		Transport: http.DefaultTransport,
-	}
-	launchHTTPClient = &http.Client{
-		Timeout:   2 * time.Second,
-		Transport: otelhttp.NewTransport(http.DefaultTransport),
-	}
-	noaaAPIURL = noaaAPIURLTemplate
-	spacedevsAPIURL = spacedevsAPIURLDefault
-	weatherCache = cache.New(time.Hour, 2*time.Hour)
-	tideCache = cache.New(30*time.Minute, time.Hour)
-	launchCache = cache.New(15*time.Minute, time.Hour)
-	autoRefresh = 30 * time.Minute
-	enableRocketPreview = false
-
-	var err error
-	funcs := template.FuncMap{
-		"getIconClassName": getIconClassName,
-	}
-	tmpl, err = template.New("index.html").Funcs(funcs).ParseFS(templatesFS, "templates/index.html")
-	if err != nil {
-		log.Fatalf("failed to parse templates: %v", err)
-	}
-	svgTmpl, err = template.New("dashboard.svg").Funcs(funcs).ParseFS(templatesFS, "templates/dashboard.svg")
-	if err != nil {
-		log.Fatalf("failed to parse SVG template: %v", err)
-	}
-}
-
 func configureRuntime() error {
 	weatherAPIURL = strings.TrimSpace(os.Getenv("WEATHER_API_URL"))
 	if weatherAPIURL == "" {
@@ -169,46 +126,34 @@ func configureRuntime() error {
 		}
 		weatherAPIURL = fmt.Sprintf(weatherAPIURLTemplate, openWeatherAPIKey)
 	}
-
-	noaaAPIURL = strings.TrimSpace(os.Getenv("NOAA_API_URL"))
-	if noaaAPIURL == "" {
-		noaaAPIURL = noaaAPIURLTemplate
-	}
-
-	spacedevsAPIURL = strings.TrimSpace(os.Getenv("SPACEDEVS_API_URL"))
-	if spacedevsAPIURL == "" {
-		spacedevsAPIURL = spacedevsAPIURLDefault
-	}
-
-	exp := parseEnvDurationSeconds("CACHE_EXPIRATION", time.Hour)
-	cleanup := parseEnvDurationSeconds("CACHE_CLEANUP_INTERVAL", 2*time.Hour)
-	weatherCache = cache.New(exp, cleanup)
-	tideCache = cache.New(parseEnvDurationSeconds("TIDE_CACHE_EXPIRATION", 30*time.Minute), cleanup)
-	launchCache = cache.New(parseEnvDurationSeconds("LAUNCH_CACHE_EXPIRATION", 15*time.Minute), cleanup)
-	configureSurfRuntime(cleanup)
+	noaaAPIURL = envOr("NOAA_API_URL", noaaAPIURLDefault)
+	spacedevsAPIURL = envOr("SPACEDEVS_API_URL", spacedevsAPIURLDefault)
+	surfAPIURL = envOr("SURF_API_URL", surfAPIURLDefault)
+	upstream = newUpstream()
 	autoRefresh = parseEnvDurationSeconds("AUTO_REFRESH_SECONDS", 30*time.Minute)
 	launchHTTPClient.Timeout = parseEnvDurationSeconds("LAUNCH_API_TIMEOUT_SECONDS", 2*time.Second)
 	enableRocketPreview = parseEnvBool("ENABLE_ROCKET_PREVIEW")
-
 	return nil
 }
 
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
 func readSecret(secretName string) (string, error) {
-	secretPath := filepath.Join(secretMountPath, secretName)
-	secretValue, err := os.ReadFile(secretPath)
+	secretValue, err := os.ReadFile(filepath.Join(secretMountPath, secretName))
 	if err != nil {
 		return "", fmt.Errorf("failed to read secret file: %v", err)
 	}
 	return strings.TrimSpace(string(secretValue)), nil
 }
 
+// parseEnvDurationSeconds reads a positive whole number of seconds.
 func parseEnvDurationSeconds(key string, def time.Duration) time.Duration {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return def
-	}
-	// Interpret as integer seconds
-	secs, err := strconv.Atoi(v)
+	secs, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key)))
 	if err != nil || secs <= 0 {
 		return def
 	}
@@ -225,48 +170,20 @@ func parseEnvBool(key string) bool {
 }
 
 func setupOpenTelemetry(ctx context.Context) (func(context.Context) error, error) {
-	endpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
-	tracesEndpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
-	if endpoint == "" && tracesEndpoint == "" {
+	if envOr("OTEL_EXPORTER_OTLP_ENDPOINT", "") == "" && envOr("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "") == "" {
 		return nil, nil
 	}
-
 	exporter, err := otlptracehttp.New(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("create OTLP trace exporter: %w", err)
 	}
-
-	serviceName := strings.TrimSpace(os.Getenv("OTEL_SERVICE_NAME"))
-	if serviceName == "" {
-		serviceName = "kindle-weather"
-	}
-
-	res := resource.NewWithAttributes(
-		"",
-		attribute.String("service.name", serviceName),
-	)
-
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(exporter),
-		sdktrace.WithResource(res),
+		sdktrace.WithResource(resource.NewWithAttributes("", attribute.String("service.name", envOr("OTEL_SERVICE_NAME", "kindle-weather")))),
 	)
 	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}),
-	)
-
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	return tp.Shutdown, nil
-}
-
-func buildAutoRefreshURL(r *http.Request, refreshToken int64) string {
-	q := r.URL.Query()
-	q.Set("refresh", strconv.FormatInt(refreshToken, 10))
-
-	return (&url.URL{
-		Path:     r.URL.Path,
-		RawQuery: q.Encode(),
-		Fragment: detailSection(q.Get("section")),
-	}).String()
 }
 
 func logJSON(entry logEntry) {
@@ -276,6 +193,10 @@ func logJSON(entry logEntry) {
 		return
 	}
 	fmt.Println(string(jsonEntry))
+}
+
+func logMessage(level, format string, args ...any) {
+	logJSON(logEntry{Timestamp: time.Now().Format(time.RFC3339), Level: level, Message: fmt.Sprintf(format, args...)})
 }
 
 type loggingResponseWriter struct {
@@ -291,16 +212,12 @@ func (lrw *loggingResponseWriter) WriteHeader(code int) {
 func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-
 		lrw := &loggingResponseWriter{w, http.StatusOK}
 		next.ServeHTTP(lrw, r)
-
 		duration := time.Since(start)
 
-		// Record metrics
 		httpRequestsTotal.WithLabelValues(r.Method, r.URL.Path, strconv.Itoa(lrw.statusCode)).Inc()
 		httpRequestDuration.WithLabelValues(r.Method, r.URL.Path).Observe(duration.Seconds())
-
 		logJSON(logEntry{
 			Timestamp: time.Now().Format(time.RFC3339),
 			Level:     "INFO",
@@ -314,28 +231,11 @@ func loggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "healthy"})
-}
-
-func readinessHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	if strings.TrimSpace(weatherAPIURL) == "" || tmpl == nil || svgTmpl == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"status":"not ready"}`))
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ready"}`))
-}
-
 func recoveryMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logJSON(logEntry{Timestamp: time.Now().Format(time.RFC3339), Level: "ERROR", Message: fmt.Sprintf("Recovered request panic: %v", recovered)})
+				logMessage("ERROR", "Recovered request panic: %v", recovered)
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
 			}
 		}()
@@ -367,50 +267,26 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--healthcheck" {
 		os.Exit(runHealthcheck())
 	}
-
 	if err := configureRuntime(); err != nil {
-		logJSON(logEntry{
-			Timestamp: time.Now().Format(time.RFC3339),
-			Level:     "FATAL",
-			Message:   err.Error(),
-		})
+		logMessage("FATAL", "%s", err)
 		os.Exit(1)
 	}
-
 	otelShutdown, err := setupOpenTelemetry(context.Background())
 	if err != nil {
-		logJSON(logEntry{
-			Timestamp: time.Now().Format(time.RFC3339),
-			Level:     "ERROR",
-			Message:   fmt.Sprintf("Failed to initialize OpenTelemetry: %v", err),
-		})
+		logMessage("ERROR", "Failed to initialize OpenTelemetry: %v", err)
 	}
-
-	mux := http.NewServeMux()
-	mux.Handle("GET /{$}", loggingMiddleware(otelhttp.NewHandler(http.HandlerFunc(handler), "GET /")))
-	mux.Handle("GET /dashboard.svg", loggingMiddleware(otelhttp.NewHandler(http.HandlerFunc(dashboardSVGHandler), "GET /dashboard.svg")))
-	mux.Handle("GET /css/", loggingMiddleware(otelhttp.NewHandler(http.StripPrefix("/css/", http.FileServer(http.Dir("css"))), "GET /css")))
-	mux.Handle("GET /font/", loggingMiddleware(otelhttp.NewHandler(http.StripPrefix("/font/", http.FileServer(http.Dir("font"))), "GET /font")))
-	mux.Handle("GET /metrics", otelhttp.NewHandler(promhttp.Handler(), "GET /metrics"))
-	mux.Handle("GET /health", otelhttp.NewHandler(http.HandlerFunc(healthHandler), "GET /health"))
-	mux.Handle("GET /ready", otelhttp.NewHandler(http.HandlerFunc(readinessHandler), "GET /ready"))
 
 	server := &http.Server{
 		Addr:              ":8080",
-		Handler:           recoveryMiddleware(mux),
+		Handler:           recoveryMiddleware(newMux()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      12 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
-
 	serverErrors := make(chan error, 1)
 	go func() {
-		logJSON(logEntry{
-			Timestamp: time.Now().Format(time.RFC3339),
-			Level:     "INFO",
-			Message:   "Server started at http://localhost:8080",
-		})
+		logMessage("INFO", "Server started at http://localhost:8080")
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			serverErrors <- err
 		}
@@ -421,21 +297,47 @@ func main() {
 	select {
 	case <-shutdownSignal.Done():
 	case err := <-serverErrors:
-		logJSON(logEntry{Timestamp: time.Now().Format(time.RFC3339), Level: "FATAL", Message: fmt.Sprintf("Server failed: %v", err)})
+		logMessage("FATAL", "Server failed: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)
-
 	if otelShutdown != nil {
 		if err := otelShutdown(ctx); err != nil {
-			logJSON(logEntry{
-				Timestamp: time.Now().Format(time.RFC3339),
-				Level:     "ERROR",
-				Message:   fmt.Sprintf("Failed to shut down OpenTelemetry: %v", err),
-			})
+			logMessage("ERROR", "Failed to shut down OpenTelemetry: %v", err)
 		}
 	}
+}
+
+// newMux routes every endpoint. Dashboard and asset requests are logged.
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	traced := func(pattern, name string, h http.Handler) { mux.Handle(pattern, otelhttp.NewHandler(h, name)) }
+	logged := func(pattern, name string, h http.Handler) {
+		mux.Handle(pattern, loggingMiddleware(otelhttp.NewHandler(h, name)))
+	}
+	logged("GET /{$}", "GET /", dashboardHandler(tmpl, "text/html; charset=utf-8"))
+	logged("GET /dashboard.svg", "GET /dashboard.svg", dashboardHandler(svgTmpl, "image/svg+xml; charset=utf-8"))
+	logged("GET /css/", "GET /css", http.StripPrefix("/css/", http.FileServer(http.Dir("css"))))
+	logged("GET /font/", "GET /font", http.StripPrefix("/font/", http.FileServer(http.Dir("font"))))
+	traced("GET /metrics", "GET /metrics", promhttp.Handler())
+	traced("GET /health", "GET /health", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, `{"status":"healthy"}`+"\n")
+	}))
+	traced("GET /ready", "GET /ready", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if weatherAPIURL == "" {
+			writeJSON(w, http.StatusServiceUnavailable, `{"status":"not ready"}`)
+			return
+		}
+		writeJSON(w, http.StatusOK, `{"status":"ready"}`)
+	}))
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, code int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write([]byte(body))
 }
 
 func runHealthcheck() int {
@@ -445,7 +347,6 @@ func runHealthcheck() int {
 		return 1
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
 		return 1
 	}

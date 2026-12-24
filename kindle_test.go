@@ -46,9 +46,8 @@ func TestRoundWeatherData(t *testing.T) {
 		},
 		Hourly: []HourlyWeather{
 			{
-				Temp:      75.7,
-				FeelsLike: 76.3,
-				Pop:       0.456,
+				Temp: 75.7,
+				Pop:  0.456,
 			},
 		},
 	}
@@ -78,10 +77,10 @@ func TestGetForecastHours(t *testing.T) {
 		{Dt: now.Add(8 * time.Hour).Unix()},
 	}
 
-	result := getForecastHours(hourly)
+	result := getForecastHoursAt(hourly, now)
 
 	if len(result) != 4 {
-		t.Errorf("getForecastHours() returned %d items; want 4", len(result))
+		t.Errorf("getForecastHoursAt() returned %d items; want 4", len(result))
 	}
 }
 
@@ -118,13 +117,7 @@ func TestGetIconClassName(t *testing.T) {
 }
 
 func TestProcessTideData(t *testing.T) {
-	rawData := struct {
-		Predictions []struct {
-			Time   string `json:"t"`
-			Type   string `json:"type"`
-			Height string `json:"v"`
-		} `json:"predictions"`
-	}{
+	rawData := rawTideData{
 		Predictions: []struct {
 			Time   string `json:"t"`
 			Type   string `json:"type"`
@@ -166,13 +159,7 @@ func TestProcessTideData(t *testing.T) {
 }
 
 func TestProcessTideData_InvalidHeight(t *testing.T) {
-	rawData := struct {
-		Predictions []struct {
-			Time   string `json:"t"`
-			Type   string `json:"type"`
-			Height string `json:"v"`
-		} `json:"predictions"`
-	}{
+	rawData := rawTideData{
 		Predictions: []struct {
 			Time   string `json:"t"`
 			Type   string `json:"type"`
@@ -189,13 +176,7 @@ func TestProcessTideData_InvalidHeight(t *testing.T) {
 }
 
 func TestProcessTideData_SkipsInvalidPredictions(t *testing.T) {
-	rawData := struct {
-		Predictions []struct {
-			Time   string `json:"t"`
-			Type   string `json:"type"`
-			Height string `json:"v"`
-		} `json:"predictions"`
-	}{
+	rawData := rawTideData{
 		Predictions: []struct {
 			Time   string `json:"t"`
 			Type   string `json:"type"`
@@ -220,13 +201,10 @@ func TestProcessTideData_SkipsInvalidPredictions(t *testing.T) {
 }
 
 func TestGenerateTideSVG_CompactLayout(t *testing.T) {
-	svg, err := generateTideSVG([]TidePrediction{
+	svg := generateTideSVG([]TidePrediction{
 		{Time: "3:17 AM", Type: "L", Height: 0.1},
 		{Time: "9:24 AM", Type: "H", Height: 4.2},
 	})
-	if err != nil {
-		t.Fatalf("generateTideSVG() error = %v", err)
-	}
 
 	rendered := string(svg)
 	for _, want := range []string{
@@ -260,10 +238,7 @@ func TestKindleLayoutUsesDocumentFlow(t *testing.T) {
 }
 
 func TestGenerateTideSVG_NoPredictionsRendersFallback(t *testing.T) {
-	svg, err := generateTideSVG(nil)
-	if err != nil {
-		t.Fatalf("generateTideSVG() error = %v", err)
-	}
+	svg := generateTideSVG(nil)
 
 	if !strings.Contains(string(svg), "Tide data unavailable") {
 		t.Fatalf("generated tide fallback missing unavailable text: %s", svg)
@@ -305,24 +280,37 @@ func TestFetchTideFromAPI_RetriesTransientFailure(t *testing.T) {
 	}
 }
 
-func TestFormatLaunchTime(t *testing.T) {
-	got, err := formatLaunchTime("2024-04-18T20:30:00Z")
+func TestFetchTodayKennedyLaunchShowsEasternTime(t *testing.T) {
+	if _, err := time.LoadLocation("America/New_York"); err != nil {
+		t.Skip("launch lookup needs a time zone database")
+	}
+	oldURL, oldClient := spacedevsAPIURL, launchHTTPClient
+	defer func() { spacedevsAPIURL, launchHTTPClient = oldURL, oldClient }()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[
+			{"name":"Atlas V | Kuiper","window_start":"2024-04-18T18:00:00Z","pad":{"name":"Space Launch Complex 41","location":{"name":"Cape Canaveral SFS, FL, USA"}}},
+			{"name":"Falcon 9 | Starlink","window_start":"not-a-time","pad":{"name":"Launch Complex 39A","location":{"name":"Kennedy Space Center, FL, USA"}}},
+			{"name":"Falcon Heavy | GOES-U","window_start":"2024-04-18T20:30:00Z","pad":{"name":"Launch Complex 39A","location":{"name":"Kennedy Space Center, FL, USA"}}}]}`))
+	}))
+	defer server.Close()
+	spacedevsAPIURL, launchHTTPClient = server.URL, server.Client()
+
+	launch, err := fetchTodayKennedyLaunch(context.Background(), time.Date(2024, time.April, 18, 15, 0, 0, 0, time.UTC))
 	if err != nil {
-		t.Fatalf("formatLaunchTime() unexpected error: %v", err)
+		t.Fatalf("fetchTodayKennedyLaunch() error = %v", err)
 	}
-
-	if got != "4:30pm" {
-		t.Fatalf("formatLaunchTime() = %q, want %q", got, "4:30pm")
-	}
-
-	if _, err := formatLaunchTime("not-a-time"); err == nil {
-		t.Fatal("formatLaunchTime() expected error for invalid timestamp")
+	if launch == nil || launch.Name != "Falcon Heavy | GOES-U" || launch.Scheduled != "4:30pm" {
+		t.Fatalf("fetchTodayKennedyLaunch() = %+v; want the Kennedy launch at 4:30pm", launch)
 	}
 }
 
 func TestBuildTodayKennedyLaunchURL(t *testing.T) {
+	eastern, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("needs a time zone database")
+	}
 	now := time.Date(2024, time.April, 18, 15, 0, 0, 0, time.UTC)
-	launchURL, err := buildTodayKennedyLaunchURL(now)
+	launchURL, err := buildTodayKennedyLaunchURL(now, eastern)
 	if err != nil {
 		t.Fatalf("buildTodayKennedyLaunchURL() error = %v", err)
 	}

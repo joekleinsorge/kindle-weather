@@ -187,12 +187,12 @@ func TestBeachStatusBandFields(t *testing.T) {
 		Start: time.Date(2026, 10, 15, 7, 17, 0, 0, loc), End: time.Date(2026, 10, 15, 11, 0, 0, 0, loc),
 		WaveHeight: 3, WavePeriod: 9, WindSpeed: 5,
 	}
-	status := getBeachStatusWithWindow(nil, window, now)
+	status := getBeachStatus(nil, window, now)
 	if status.Label != "GOOD SURF TODAY" || status.Big != "7–11" || status.Suffix != "AM" || status.Detail != "3.0 ft @ 9 s\nwind 5 mph" {
 		t.Fatalf("upcoming window: %+v", status)
 	}
 
-	status = getBeachStatusWithWindow(nil, window, now.Add(2*time.Hour))
+	status = getBeachStatus(nil, window, now.Add(2*time.Hour))
 	if status.Label != "GOOD SURF UNTIL" || status.Big != "11" || status.Suffix != "AM" {
 		t.Fatalf("current window: %+v", status)
 	}
