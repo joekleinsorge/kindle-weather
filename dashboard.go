@@ -313,8 +313,11 @@ func tideTimeToday(tide TidePrediction, now time.Time) (time.Time, bool) {
 	return time.Date(localNow.Year(), localNow.Month(), localNow.Day(), clock.Hour(), clock.Minute(), 0, 0, localNow.Location()), true
 }
 
+// clock lets tests render the dashboard at a fixed moment.
+var clock = time.Now
+
 func handler(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
+	now := clock()
 	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 	defer cancel()
 
@@ -342,7 +345,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 }
 
 func dashboardSVGHandler(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
+	now := clock()
 	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 	defer cancel()
 	snapshot, err := loadDashboardSnapshot(ctx, now)
