@@ -132,10 +132,20 @@ func TestRenderedDashboardMatchesGolden(t *testing.T) {
 				if name == "" {
 					name = "index"
 				}
-				checkGolden(t, filepath.Join("testdata", "golden", scenario.name+"_"+name+goldenExtension(target)), got)
+				checkGolden(t, filepath.Join("testdata", goldenDir(), scenario.name+"_"+name+goldenExtension(target)), got)
 			}
 		})
 	}
+}
+
+// goldenDir picks the expected output for this machine. The released image
+// has no time zone database, so it takes the fallback paths; check that set by
+// running this test inside the image's base (see testdata/README.md).
+func goldenDir() string {
+	if _, err := time.LoadLocation("America/New_York"); err != nil {
+		return "golden-no-tzdata"
+	}
+	return "golden"
 }
 
 func goldenExtension(target string) string {
