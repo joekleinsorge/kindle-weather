@@ -75,22 +75,26 @@ func TestUpcomingSuperLowTide(t *testing.T) {
 }
 
 func TestGetBeachStatus_TideTakesPrecedenceOverSurf(t *testing.T) {
-	loc, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		t.Fatalf("time.LoadLocation() error = %v", err)
-	}
-	now := time.Date(2026, time.August, 11, 8, 0, 0, 0, loc)
+	now := time.Date(2026, time.August, 11, 8, 0, 0, 0, easternLocation())
 	predictions := []TidePrediction{{Time: "1:45 PM", Type: "L", Height: -0.2}}
 
-	status := getBeachStatus(predictions, true, now)
+	status := getBeachStatus(predictions, morningSurfWindow(now), now)
 	if status == nil || status.Kind != "tide" || status.Text != "Super low tide at 1:45 PM (-0.2 ft)" {
 		t.Fatalf("getBeachStatus() = %+v; want upcoming tide status", status)
 	}
 }
 
 func TestGetBeachStatus_FallsBackToSurf(t *testing.T) {
-	status := getBeachStatus(nil, true, time.Now())
-	if status == nil || status.Kind != "surf" || status.Text != "Good surf today" {
+	now := time.Date(2026, time.August, 11, 8, 0, 0, 0, easternLocation())
+	status := getBeachStatus(nil, morningSurfWindow(now), now)
+	if status == nil || status.Kind != "surf" || status.Text != "Best surf 9 AM–10 AM · 3.0 ft @ 9s" {
 		t.Fatalf("getBeachStatus() = %+v; want surf status", status)
 	}
+	if getBeachStatus(nil, nil, now) != nil {
+		t.Fatal("getBeachStatus() reported a beach status without tide or surf")
+	}
+}
+
+func morningSurfWindow(now time.Time) *SurfWindow {
+	return &SurfWindow{Start: now.Add(time.Hour), End: now.Add(2 * time.Hour), WaveHeight: 3, WavePeriod: 9, WindSpeed: 4}
 }

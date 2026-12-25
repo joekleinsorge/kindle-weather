@@ -12,42 +12,36 @@ import (
 	"time"
 )
 
-type WeatherSnapshot struct {
-	Data      WeatherData
-	FetchedAt time.Time
-	Stale     bool
+// upstreamSources caches each API the dashboard reads.
+type upstreamSources struct {
+	weather *source[WeatherData]
+	tide    *source[TideData]
+	surf    *source[SurfForecast]
+	launch  *source[*LaunchInfo]
 }
 
-type TideSnapshot struct {
-	Data      TideData
-	FetchedAt time.Time
-	Stale     bool
-}
-
-type SurfSnapshot struct {
-	Data      SurfForecast
-	FetchedAt time.Time
-	Stale     bool
-}
-
-type LaunchSnapshot struct {
-	Data      *LaunchInfo
-	FetchedAt time.Time
-	Stale     bool
+func newUpstream() upstreamSources {
+	return upstreamSources{
+		weather: newSource("weather", "CACHE_EXPIRATION", time.Hour, constantKey, fetchWeatherFromAPI, func(fetchedAt, now time.Time) bool {
+			return now.Sub(fetchedAt) <= maxWeatherStaleAge
+		}),
+		tide:   newSource("tide", "TIDE_CACHE_EXPIRATION", 30*time.Minute, easternDate, fetchTide, tideFallbackUsable),
+		surf:   newSource("surf", "SURF_CACHE_EXPIRATION", 30*time.Minute, constantKey, fetchSurfForecast, surfFallbackUsable),
+		launch: newSource("launches", "LAUNCH_CACHE_EXPIRATION", 15*time.Minute, easternDate, fetchTodayKennedyLaunch, nil),
+	}
 }
 
 type DashboardSnapshot struct {
-	Weather WeatherSnapshot
-	Tide    TideSnapshot
-	Surf    SurfSnapshot
-	Launch  LaunchSnapshot
+	Weather snapshot[WeatherData]
+	Tide    snapshot[TideData]
+	Surf    snapshot[SurfForecast]
+	Launch  snapshot[*LaunchInfo]
 }
 
 type ForecastView struct {
 	Time        string
 	Temperature string
 	Description string
-	IconClass   string
 }
 
 type Notice struct {
@@ -68,7 +62,6 @@ type DashboardView struct {
 	SunEventLabel      string
 	SunEventTime       string
 	Summary            string
-	Forecast           []ForecastView
 	ForecastSlots      [4]ForecastView
 	TideSVG            template.HTML
 	MoonPhaseIcon      string
@@ -77,7 +70,6 @@ type DashboardView struct {
 	Horizontal         bool
 	KennedyLaunch      *LaunchInfo
 	BeachStatus        *BeachStatus
-	Notices            []Notice
 	NoticeSlots        [2]Notice
 	DetailLinks        map[string]string
 	SurfHours          []SurfHourView
@@ -87,119 +79,70 @@ type DashboardView struct {
 	SurfUpdated        string
 	TideUpdated        string
 	RainUpdated        string
-	Stale              bool
 	AutoRefreshSeconds int
 	AutoRefreshURL     string
 }
 
+// loadDashboardSnapshot reads every source at once. Only weather is required.
 func loadDashboardSnapshot(ctx context.Context, now time.Time) (DashboardSnapshot, error) {
 	var snapshot DashboardSnapshot
 	var weatherErr, tideErr, surfErr, launchErr error
-
 	var wg sync.WaitGroup
-	wg.Add(4)
-	go func() {
-		defer wg.Done()
-		snapshot.Weather, weatherErr = getWeatherSnapshot(ctx, now)
-	}()
-	go func() {
-		defer wg.Done()
-		snapshot.Tide, tideErr = getTideSnapshot(ctx, now)
-	}()
-	go func() {
-		defer wg.Done()
-		snapshot.Surf, surfErr = getSurfSnapshot(ctx, now)
-	}()
-	go func() {
-		defer wg.Done()
-		snapshot.Launch, launchErr = getTodayKennedyLaunchSnapshot(ctx, now)
-	}()
+	wg.Go(func() { snapshot.Weather, weatherErr = upstream.weather.get(ctx, now) })
+	wg.Go(func() { snapshot.Tide, tideErr = upstream.tide.get(ctx, now) })
+	wg.Go(func() { snapshot.Surf, surfErr = upstream.surf.get(ctx, now) })
+	wg.Go(func() { snapshot.Launch, launchErr = upstream.launch.get(ctx, now) })
 	wg.Wait()
 
 	if weatherErr != nil {
 		return DashboardSnapshot{}, weatherErr
 	}
-	logOptionalSourceError("tide", tideErr, now)
-	logOptionalSourceError("surf", surfErr, now)
-	logOptionalSourceError("launch", launchErr, now)
-	return snapshot, nil
-}
-
-func logOptionalSourceError(source string, err error, now time.Time) {
-	if err == nil {
-		return
+	for i, err := range []error{tideErr, surfErr, launchErr} {
+		if err != nil {
+			logMessage("WARN", "Error getting %s data: %v", []string{"tide", "surf", "launch"}[i], err)
+		}
 	}
-	logJSON(logEntry{
-		Timestamp: now.Format(time.RFC3339),
-		Level:     "WARN",
-		Message:   fmt.Sprintf("Error getting %s data: %v", source, err),
-	})
+	return snapshot, nil
 }
 
 func buildDashboardView(snapshot DashboardSnapshot, r *http.Request, now time.Time) DashboardView {
 	weather := snapshot.Weather.Data
 	currentCondition := weather.Current.Weather[0]
-	forecastHours := getForecastHoursAt(weather.Hourly, now)
+	loc := surfLocation(weather)
+	notices := buildActionNotices(weather, now)
 
 	view := DashboardView{
 		CurrentTemperature: fmt.Sprintf("%.0f°", weather.Current.Temp),
 		CurrentIconClass:   getIconClassName(currentCondition.Icon, currentCondition.ID),
+		FeelsLike:          fmt.Sprintf("%.0f", weather.Current.FeelsLike),
+		NowLabel:           strings.ToUpper(now.In(loc).Format("Mon 3:04 PM")),
+		Rain:               buildRainBand(weather.Hourly, now, loc),
+		Tide:               buildTideBand(snapshot.Tide.Data.Predictions, now, easternLocation()),
+		OverviewNotices:    overviewNotices(notices),
 		Summary:            weather.Daily[0].Summary,
+		TideSVG:            generateTideSVG(snapshot.Tide.Data.Predictions),
 		MoonPhaseIcon:      getMoonPhaseIcon(weather.Daily[0].MoonPhase),
 		Sunrise:            weather.Current.SunriseFormatted,
 		Sunset:             weather.Current.SunsetFormatted,
 		Horizontal:         r.URL.Query().Has("h"),
 		KennedyLaunch:      snapshot.Launch.Data,
-		Notices:            buildActionNotices(weather, now),
-		Stale:              snapshot.Weather.Stale || snapshot.Tide.Stale || snapshot.Surf.Stale,
-		AutoRefreshURL:     buildAutoRefreshURL(r, now.Unix()),
+		BeachStatus:        getBeachStatus(snapshot.Tide.Data.Predictions, bestSurfWindow(snapshot.Surf.Data, weather, now), now),
 		DetailLinks:        detailLinks(r),
+		AutoRefreshSeconds: int(adaptiveRefreshInterval(snapshot, now).Seconds()),
+		AutoRefreshURL:     buildAutoRefreshURL(r, now.Unix()),
 	}
-
 	if view.Summary == "" {
 		view.Summary = currentCondition.Description
 	}
-	for _, hour := range forecastHours {
-		condition := hour.Weather[0]
-		item := ForecastView{
-			Time:        hour.DtFormatted,
-			Temperature: fmt.Sprintf("%.0f°", hour.Temp),
-			Description: condition.Description,
-			IconClass:   getIconClassName(condition.Icon, condition.ID),
-		}
-		view.Forecast = append(view.Forecast, item)
+	view.MoonPercent, view.MoonName = moonDescription(weather.Daily[0].MoonPhase)
+	view.SunEventLabel, view.SunEventTime = nextSunEvent(weather, now, loc)
+	for i, hour := range getForecastHoursAt(weather.Hourly, now) {
+		view.ForecastSlots[i] = ForecastView{Time: hour.DtFormatted, Temperature: fmt.Sprintf("%.0f°", hour.Temp), Description: hour.Weather[0].Description}
 	}
-	for i := range view.ForecastSlots {
-		if i < len(view.Forecast) {
-			view.ForecastSlots[i] = view.Forecast[i]
-		}
-	}
-	for i := range view.NoticeSlots {
-		if i < len(view.Notices) {
-			view.NoticeSlots[i] = view.Notices[i]
-		}
-	}
-
-	view.TideSVG, _ = generateTideSVG(snapshot.Tide.Data.Predictions)
-	surfWindow := bestSurfWindow(snapshot.Surf.Data, weather, now)
-	view.BeachStatus = getBeachStatusWithWindow(snapshot.Tide.Data.Predictions, surfWindow, now)
-	populateOverview(&view, snapshot, now)
-	view.AutoRefreshSeconds = int(adaptiveRefreshInterval(snapshot, now).Seconds())
+	copy(view.NoticeSlots[:], notices)
 	populateDetails(&view, snapshot, now)
 	recordSourceAges(snapshot, now)
 	return view
-}
-
-func populateOverview(view *DashboardView, snapshot DashboardSnapshot, now time.Time) {
-	weather := snapshot.Weather.Data
-	loc := surfLocation(weather)
-	view.FeelsLike = fmt.Sprintf("%.0f", weather.Current.FeelsLike)
-	view.NowLabel = strings.ToUpper(now.In(loc).Format("Mon 3:04 PM"))
-	view.Rain = buildRainBand(weather.Hourly, now, loc)
-	view.Tide = buildTideBand(snapshot.Tide.Data.Predictions, now, easternLocation())
-	view.OverviewNotices = overviewNotices(view.Notices)
-	view.MoonPercent, view.MoonName = moonDescription(weather.Daily[0].MoonPhase)
-	view.SunEventLabel, view.SunEventTime = nextSunEvent(weather, now, loc)
 }
 
 func recordSourceAges(snapshot DashboardSnapshot, now time.Time) {
@@ -210,37 +153,31 @@ func recordSourceAges(snapshot DashboardSnapshot, now time.Time) {
 		"launches": snapshot.Launch.FetchedAt,
 	}
 	for source, fetchedAt := range ages {
-		if fetchedAt.IsZero() {
-			continue
+		if !fetchedAt.IsZero() {
+			sourceDataAgeSeconds.WithLabelValues(source).Set(max(0, now.Sub(fetchedAt).Seconds()))
 		}
-		sourceDataAgeSeconds.WithLabelValues(source).Set(max(0, now.Sub(fetchedAt).Seconds()))
 	}
 }
 
+// buildActionNotices lists up to two things worth acting on: an alert, rain
+// within 12 hours, high UV, strong gusts, or heat or cold.
 func buildActionNotices(weather WeatherData, now time.Time) []Notice {
 	var notices []Notice
 	if len(weather.Alerts) > 0 && strings.TrimSpace(weather.Alerts[0].Event) != "" {
 		notices = append(notices, Notice{Kind: "alert", Text: weather.Alerts[0].Event})
 	}
-
 	for _, hour := range weather.Hourly {
 		forecastTime := time.Unix(hour.Dt, 0)
 		if forecastTime.Before(now) || forecastTime.After(now.Add(12*time.Hour)) {
 			continue
 		}
 		if hour.Pop >= 50 || hour.Rain.OneH > 0 {
-			notices = append(notices, Notice{
-				Kind: "rain",
-				Text: fmt.Sprintf("Rain likely around %s (%.0f%%)", hour.DtFormatted, hour.Pop),
-			})
+			notices = append(notices, Notice{Kind: "rain", Text: fmt.Sprintf("Rain likely around %s (%.0f%%)", hour.DtFormatted, hour.Pop)})
 			break
 		}
 	}
 
-	uvi := weather.Current.Uvi
-	if len(weather.Daily) > 0 && weather.Daily[0].Uvi > uvi {
-		uvi = weather.Daily[0].Uvi
-	}
+	uvi := max(weather.Current.Uvi, weather.Daily[0].Uvi)
 	if uvi >= 8 {
 		notices = append(notices, Notice{Kind: "uv", Text: fmt.Sprintf("Very high UV today (%.0f)", uvi)})
 	} else if uvi >= 6 {
@@ -263,32 +200,23 @@ func buildActionNotices(weather WeatherData, now time.Time) []Notice {
 	} else if weather.Current.FeelsLike <= 40 {
 		notices = append(notices, Notice{Kind: "temperature", Text: fmt.Sprintf("Feels like %.0f° — dress warmly", weather.Current.FeelsLike)})
 	}
-
-	if len(notices) > 2 {
-		return notices[:2]
-	}
-	return notices
+	return notices[:min(len(notices), 2)]
 }
 
+// adaptiveRefreshInterval refreshes less overnight and more often ahead of a
+// launch, rain or a super low tide.
 func adaptiveRefreshInterval(snapshot DashboardSnapshot, now time.Time) time.Duration {
 	interval := autoRefresh
-	localNow := now.In(surfLocation(snapshot.Weather.Data))
-	if localNow.Hour() >= 22 || localNow.Hour() < 5 {
-		interval = max(interval*3, 90*time.Minute)
-		if interval > 2*time.Hour {
-			interval = 2 * time.Hour
-		}
+	if hour := now.In(surfLocation(snapshot.Weather.Data)).Hour(); hour >= 22 || hour < 5 {
+		interval = min(max(interval*3, 90*time.Minute), 2*time.Hour)
 	}
-
 	if launch := snapshot.Launch.Data; launch != nil && !launch.Start.IsZero() {
-		untilLaunch := launch.Start.Sub(now)
-		if untilLaunch > 0 && untilLaunch <= 2*time.Hour {
+		if untilLaunch := launch.Start.Sub(now); untilLaunch > 0 && untilLaunch <= 2*time.Hour {
 			interval = min(interval, 5*time.Minute)
 		}
 	}
 	for _, hour := range snapshot.Weather.Data.Hourly {
-		until := time.Unix(hour.Dt, 0).Sub(now)
-		if until > 0 && until <= 2*time.Hour && (hour.Pop >= 50 || hour.Rain.OneH > 0) {
+		if until := time.Unix(hour.Dt, 0).Sub(now); until > 0 && until <= 2*time.Hour && (hour.Pop >= 50 || hour.Rain.OneH > 0) {
 			interval = min(interval, 10*time.Minute)
 			break
 		}
@@ -298,74 +226,41 @@ func adaptiveRefreshInterval(snapshot DashboardSnapshot, now time.Time) time.Dur
 			interval = min(interval, 15*time.Minute)
 		}
 	}
-	if interval < time.Minute {
-		return time.Minute
-	}
-	return interval
+	return max(interval, time.Minute)
 }
 
-func tideTimeToday(tide TidePrediction, now time.Time) (time.Time, bool) {
-	clock, err := time.Parse("3:04 PM", tide.Time)
-	if err != nil {
-		return time.Time{}, false
-	}
-	localNow := now.In(easternLocation())
-	return time.Date(localNow.Year(), localNow.Month(), localNow.Day(), clock.Hour(), clock.Minute(), 0, 0, localNow.Location()), true
-}
+// clock lets tests render the dashboard at a fixed moment.
+var clock = time.Now
 
-func handler(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
-	defer cancel()
+// dashboardHandler renders the page or the SVG from the same view.
+func dashboardHandler(t *template.Template, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		now := clock()
+		ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
+		defer cancel()
 
-	snapshot, err := loadDashboardSnapshot(ctx, now)
-	if err != nil {
-		logJSON(logEntry{Timestamp: now.Format(time.RFC3339), Level: "ERROR", Message: fmt.Sprintf("Error getting weather data: %v", err)})
-		http.Error(w, "Weather data is temporarily unavailable", http.StatusServiceUnavailable)
-		return
+		snapshot, err := loadDashboardSnapshot(ctx, now)
+		if err != nil {
+			logMessage("ERROR", "Error getting weather data: %v", err)
+			http.Error(w, "Weather data is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if enableRocketPreview && r.URL.Query().Has("rocketPreview") {
+			snapshot.Launch.Data = &LaunchInfo{Scheduled: "4:30pm"}
+		}
+		var output bytes.Buffer
+		if err := t.Execute(&output, buildDashboardView(snapshot, r, now)); err != nil {
+			logMessage("ERROR", "Could not render template: %v", err)
+			http.Error(w, "Could not render dashboard", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Expires", "0")
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(output.Bytes())
 	}
-	if enableRocketPreview && r.URL.Query().Has("rocketPreview") {
-		snapshot.Launch.Data = &LaunchInfo{Scheduled: "4:30pm"}
-	}
-	view := buildDashboardView(snapshot, r, now)
-
-	var output bytes.Buffer
-	if err := tmpl.Execute(&output, view); err != nil {
-		logJSON(logEntry{Timestamp: now.Format(time.RFC3339), Level: "ERROR", Message: fmt.Sprintf("Could not render template: %v", err)})
-		http.Error(w, "Could not render dashboard", http.StatusInternalServerError)
-		return
-	}
-
-	setDashboardHeaders(w, "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(output.Bytes())
-}
-
-func dashboardSVGHandler(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
-	defer cancel()
-	snapshot, err := loadDashboardSnapshot(ctx, now)
-	if err != nil {
-		http.Error(w, "Weather data is temporarily unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	view := buildDashboardView(snapshot, r, now)
-	var output bytes.Buffer
-	if err := svgTmpl.Execute(&output, view); err != nil {
-		http.Error(w, "Could not render dashboard image", http.StatusInternalServerError)
-		return
-	}
-	setDashboardHeaders(w, "image/svg+xml; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(output.Bytes())
-}
-
-func setDashboardHeaders(w http.ResponseWriter, contentType string) {
-	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("Expires", "0")
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
 }

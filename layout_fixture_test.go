@@ -29,8 +29,8 @@ func TestLayoutFixtureServer(t *testing.T) {
 				Kind: "surf", Text: "Best surf 9 AM–11 AM · 3.0 ft @ 10s",
 				Label: "GOOD SURF TODAY", Big: "9–11", Suffix: "AM", Detail: "3.0 ft @ 10 s\nwind 8 mph",
 			},
-			Notices: []Notice{{Kind: "rain", Text: "Rain likely around 1:00 PM (80%)"}, {Kind: "alert", Text: "Very high UV · use sun protection"}},
 		}
+		notices := []Notice{{Kind: "rain", Text: "Rain likely around 1:00 PM (80%)"}, {Kind: "alert", Text: "Very high UV · use sun protection"}}
 		// A fixed time keeps the overview bands identical between runs.
 		loc := easternLocation()
 		now := time.Date(2026, 10, 15, 8, 27, 0, 0, loc)
@@ -64,21 +64,21 @@ func TestLayoutFixtureServer(t *testing.T) {
 				view.Tide.Caption = "in about 12½ hrs · high 12:59p"
 			}
 			view.BeachStatus, view.KennedyLaunch = nil, nil
-			view.Notices = []Notice{{Kind: "alert", Text: "Gale Warning"}, {Text: "High UV today (7)"}}
+			notices = []Notice{{Kind: "alert", Text: "Gale Warning"}, {Text: "High UV today (7)"}}
 		}
 		if r.URL.Query().Has("long") {
 			// Worst case: widest temperature, a fallback text band, and two alerts.
 			view.CurrentTemperature = "104°"
 			view.BeachStatus = &BeachStatus{Kind: "tide", Text: "Super low tide at 10:25 AM (-0.2 ft)"}
-			view.Notices = append(view.Notices, Notice{Kind: "wind", Text: "Wind gusts up to 38 mph"})
+			notices = append(notices, Notice{Kind: "wind", Text: "Wind gusts up to 38 mph"})
 		}
 		if r.URL.Query().Has("minimal") {
 			view.KennedyLaunch = nil
 			view.BeachStatus = nil
-			view.Notices = nil
+			notices = nil
 			view.Tide = nil
 		}
-		view.OverviewNotices = overviewNotices(view.Notices)
+		view.OverviewNotices = overviewNotices(notices)
 		if !r.URL.Query().Has("minimal") {
 			for i := 0; i < 12; i++ {
 				view.SurfHours = append(view.SurfHours, SurfHourView{Time: "Thu 11 PM", Height: "3.0 ft", Period: "10 s", Direction: "NE", Wind: "12 mph NW"})
@@ -88,10 +88,7 @@ func TestLayoutFixtureServer(t *testing.T) {
 		} else {
 			view.SurfSummary = "Surf forecast temporarily unavailable."
 		}
-		for _, time := range []string{"11:00 AM", "1:00 PM", "3:00 PM", "5:00 PM"} {
-			view.Forecast = append(view.Forecast, ForecastView{Time: time, Temperature: "101°", Description: "heavy intensity rain", IconClass: "wi wi-day-rain"})
-		}
-		view.TideSVG, _ = generateTideSVG([]TidePrediction{
+		view.TideSVG = generateTideSVG([]TidePrediction{
 			{Time: "4:38 AM", Type: "H", Height: 3}, {Time: "10:25 AM", Type: "L", Height: 0},
 			{Time: "5:13 PM", Type: "H", Height: 3}, {Time: "11:13 PM", Type: "L", Height: 0},
 		})

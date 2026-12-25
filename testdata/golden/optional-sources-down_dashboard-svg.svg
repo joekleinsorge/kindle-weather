@@ -1,0 +1,42 @@
+<!-- status 200
+Cache-Control: no-store, no-cache, must-revalidate, max-age=0
+Content-Type: image/svg+xml; charset=utf-8
+Expires: 0
+Pragma: no-cache
+Referrer-Policy: no-referrer
+X-Content-Type-Options: nosniff -->
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description"
+     width="758" height="1024"
+     viewBox="0 0 758 1024">
+  <title id="title">Weather and tide dashboard</title>
+  <description id="description">Expect a day of partly cloudy with rain</description>
+  <rect width="100%" height="100%" fill="white"/>
+  <g fill="black" font-family="Arial, Helvetica, sans-serif" text-anchor="middle">
+    <text x="50%" y="100" font-size="86" font-weight="bold">66°</text>
+    <text x="50%" y="150" font-size="28">Expect a day of partly cloudy with rain</text>
+    
+    <text x="50%" y="230" font-size="19" font-weight="bold">Wind gusts up to 26 mph</text>
+    
+    <line x1="35" y1="270" x2="723" y2="270" stroke="black" stroke-width="4"/>
+    <g font-size="18">
+      <text x="12.5%" y="310">4:00 PM</text>
+      <text x="12.5%" y="365" font-size="42" font-weight="bold">80°</text>
+      <text x="12.5%" y="400">scattered clouds</text>
+      <text x="37.5%" y="310">6:00 PM</text>
+      <text x="37.5%" y="365" font-size="42" font-weight="bold">81°</text>
+      <text x="37.5%" y="400">scattered clouds</text>
+      <text x="62.5%" y="310">8:00 PM</text>
+      <text x="62.5%" y="365" font-size="42" font-weight="bold">77°</text>
+      <text x="62.5%" y="400">clear sky</text>
+      <text x="87.5%" y="310">10:00 PM</text>
+      <text x="87.5%" y="365" font-size="42" font-weight="bold">79°</text>
+      <text x="87.5%" y="400">clear sky</text>
+    </g>
+    <g transform="translate(79, 500)">
+    <svg width="600" height="125" viewBox="0 0 600 125">
+		<line x1="65" y1="54" x2="535" y2="54" stroke="black" stroke-width="2" stroke-dasharray="6 6" />
+		<text x="300" y="62" font-size="22" text-anchor="middle" font-weight="bold">Tide data unavailable</text>
+    </svg></g>
+    <text x="50%" y="945" font-size="22">Sunrise 7:18 AM · Sunset 7:06 PM</text>
+  </g>
+</svg>

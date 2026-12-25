@@ -222,7 +222,6 @@ kubectl describe deployment kindle-weather
 
 ## Dependencies
 
-- github.com/patrickmn/go-cache - For caching API responses
 - Weather Icons font - For weather symbols
 
 ## API Endpoints

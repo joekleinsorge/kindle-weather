@@ -3,18 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"html/template"
-	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/patrickmn/go-cache"
 )
+
+const tideAPIMaxAttempts = 3
 
 type TideData struct {
 	Predictions []TidePrediction `json:"predictions"`
@@ -27,62 +24,29 @@ type TidePrediction struct {
 	Date   string  `json:"-"`
 }
 
-type tideCacheEntry struct {
-	Tide      TideData
-	FetchedAt time.Time
+// rawTideData is NOAA's response, where heights arrive as strings.
+type rawTideData struct {
+	Predictions []struct {
+		Time   string `json:"t"`
+		Type   string `json:"type"`
+		Height string `json:"v"`
+	} `json:"predictions"`
 }
 
-func getTide(ctx context.Context) (TideData, error) {
-	snapshot, err := getTideSnapshot(ctx, time.Now())
-	return snapshot.Data, err
-}
-
-func getTideSnapshot(ctx context.Context, now time.Time) (TideSnapshot, error) {
-	localNow := now.In(easternLocation())
-	cacheKey := localNow.Format("2006-01-02")
-	if cachedData, found := tideCache.Get(cacheKey); found {
-		cacheRequestsTotal.WithLabelValues("tide", "hit").Inc()
-		entry := cachedData.(tideCacheEntry)
-		return TideSnapshot{Data: entry.Tide, FetchedAt: entry.FetchedAt}, nil
-	}
-
-	tideRefreshMu.Lock()
-	defer tideRefreshMu.Unlock()
-	if cachedData, found := tideCache.Get(cacheKey); found {
-		cacheRequestsTotal.WithLabelValues("tide", "hit_after_wait").Inc()
-		entry := cachedData.(tideCacheEntry)
-		return TideSnapshot{Data: entry.Tide, FetchedAt: entry.FetchedAt}, nil
-	}
-
+// fetchTide gets today's predictions, retrying transient failures, and
+// rejects predictions for any other day.
+func fetchTide(ctx context.Context, now time.Time) (TideData, error) {
 	tide, err := fetchTideFromAPI(ctx)
-	if err == nil && !tideMatchesDate(tide, cacheKey) {
-		err = &APIError{URL: noaaAPIURL, Operation: "validate tide data", Err: fmt.Errorf("predictions are not for %s", cacheKey)}
+	if today := easternDate(now); err == nil && !tideMatchesDate(tide, today) {
+		err = &APIError{URL: noaaAPIURL, Operation: "validate tide data", Err: fmt.Errorf("predictions are not for %s", today)}
 	}
-	if err != nil {
-		apiRequestErrors.WithLabelValues("tide").Inc()
-		if cachedData, found := tideCache.Get(tideCacheKeyLatest); found {
-			entry := cachedData.(tideCacheEntry)
-			// Yesterday's clock-only tide predictions must never be presented as
-			// today's tides.
-			if entry.FetchedAt.In(easternLocation()).Format("2006-01-02") != cacheKey {
-				return TideSnapshot{}, err
-			}
-			logJSON(logEntry{
-				Timestamp: now.Format(time.RFC3339),
-				Level:     "WARN",
-				Message:   fmt.Sprintf("Using cached tide data after refresh failure: %v", err),
-			})
-			cacheRequestsTotal.WithLabelValues("tide", "stale").Inc()
-			return TideSnapshot{Data: entry.Tide, FetchedAt: entry.FetchedAt, Stale: true}, nil
-		}
-		return TideSnapshot{}, err
-	}
-	cacheRequestsTotal.WithLabelValues("tide", "miss").Inc()
-	entry := tideCacheEntry{Tide: tide, FetchedAt: now}
-	tideCache.Set(cacheKey, entry, cache.DefaultExpiration)
-	tideCache.Set(tideCacheKeyLatest, entry, cache.NoExpiration)
+	return tide, err
+}
 
-	return TideSnapshot{Data: tide, FetchedAt: now}, nil
+// tideFallbackUsable keeps yesterday's clock-only tide predictions from being
+// presented as today's tides.
+func tideFallbackUsable(fetchedAt, now time.Time) bool {
+	return easternDate(fetchedAt) == easternDate(now)
 }
 
 func tideMatchesDate(tide TideData, date string) bool {
@@ -102,18 +66,15 @@ func fetchTideFromAPI(ctx context.Context) (TideData, error) {
 	if err != nil {
 		return TideData{}, err
 	}
-
-	var lastErr error
-	for attempt := 1; attempt <= tideAPIMaxAttempts; attempt++ {
-		tideData, retry, err := fetchTideAttempt(ctx, tideURL)
+	for attempt := 1; ; attempt++ {
+		var raw rawTideData
+		retry, err := getJSON(ctx, httpClient, "tide", "tide", tideURL, &raw)
 		if err == nil {
-			return tideData, nil
+			return processTideData(raw)
 		}
-		lastErr = err
 		if !retry || attempt == tideAPIMaxAttempts || ctx.Err() != nil {
-			break
+			return TideData{}, err
 		}
-
 		timer := time.NewTimer(time.Duration(attempt) * 250 * time.Millisecond)
 		select {
 		case <-ctx.Done():
@@ -122,8 +83,6 @@ func fetchTideFromAPI(ctx context.Context) (TideData, error) {
 		case <-timer.C:
 		}
 	}
-
-	return TideData{}, lastErr
 }
 
 func buildTideURL(baseURL string) (string, error) {
@@ -145,73 +104,22 @@ func buildTideURL(baseURL string) (string, error) {
 	return u.String(), nil
 }
 
-func fetchTideAttempt(ctx context.Context, tideURL string) (TideData, bool, error) {
-	apiRequestsTotal.WithLabelValues("tide").Inc()
-	requestStarted := time.Now()
-	defer func() { apiRequestDuration.WithLabelValues("tide").Observe(time.Since(requestStarted).Seconds()) }()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tideURL, nil)
-	if err != nil {
-		return TideData{}, false, &APIError{URL: tideURL, Operation: "build tide request", Err: err}
-	}
-	req.Header.Set("User-Agent", "kindle-weather/1.0")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return TideData{}, true, &APIError{URL: tideURL, Operation: "GET tide data", Err: err}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= http.StatusInternalServerError
-		return TideData{}, retry, &APIError{URL: tideURL, Operation: "GET tide data", Err: fmt.Errorf("status code %d", resp.StatusCode)}
-	}
-
-	var rawData struct {
-		Predictions []struct {
-			Time   string `json:"t"`
-			Type   string `json:"type"`
-			Height string `json:"v"`
-		} `json:"predictions"`
-	}
-
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAPIResponseBytes)).Decode(&rawData); err != nil {
-		return TideData{}, true, &APIError{URL: tideURL, Operation: "decode tide data", Err: err}
-	}
-
-	tideData, err := processTideData(rawData)
-	if err != nil {
-		return TideData{}, false, err
-	}
-
-	return tideData, false, nil
-}
-
-func processTideData(rawData struct {
-	Predictions []struct {
-		Time   string `json:"t"`
-		Type   string `json:"type"`
-		Height string `json:"v"`
-	} `json:"predictions"`
-}) (TideData, error) {
-	var tideData TideData
+func processTideData(rawData rawTideData) (TideData, error) {
 	if len(rawData.Predictions) == 0 {
 		return TideData{}, &APIError{URL: noaaAPIURL, Operation: "process tide data", Err: fmt.Errorf("no predictions found")}
 	}
-
+	var tideData TideData
 	var skipped []string
 	for _, p := range rawData.Predictions {
 		if p.Type != "H" && p.Type != "L" {
 			skipped = append(skipped, fmt.Sprintf("invalid tide type %q", p.Type))
 			continue
 		}
-
 		itemTime, err := time.Parse("2006-01-02 15:04", p.Time)
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("invalid tide time %q", p.Time))
 			continue
 		}
-
 		height, err := strconv.ParseFloat(p.Height, 64)
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("invalid tide height %q", p.Height))
@@ -227,15 +135,10 @@ func processTideData(rawData struct {
 	if len(tideData.Predictions) == 0 {
 		return TideData{}, &APIError{URL: noaaAPIURL, Operation: "process tide data", Err: fmt.Errorf("no valid predictions found: %s", strings.Join(skipped, "; "))}
 	}
-
 	return tideData, nil
 }
 
-func generateTideSVG(predictions []TidePrediction) (template.HTML, error) {
-	if len(predictions) == 0 {
-		return tideUnavailableSVG(), nil
-	}
-	const svgTemplate = `
+var tideChartTmpl = template.Must(template.New("svg").Parse(`
     <svg width="600" height="125" viewBox="0 0 600 125">
 		<line x1="65" y1="39" x2="535" y2="39" stroke="black" stroke-width="1.5" />
         <path
@@ -247,105 +150,62 @@ func generateTideSVG(predictions []TidePrediction) (template.HTML, error) {
         {{range .Points}}
         <circle cx="{{.X}}" cy="{{.Y}}" r="5" fill="black" />
         {{end}}
-        {{range .Labels}}
-		<text x="{{.X}}" y="{{.Y}}" font-size="18" text-anchor="middle" font-weight="bold">{{.Type}}</text>
-		<text x="{{.X}}" y="{{.TimeY}}" font-size="22" text-anchor="middle" font-weight="bold">{{.Time}}</text>
+        {{range .Points}}
+		<text x="{{.X}}" y="82" font-size="18" text-anchor="middle" font-weight="bold">{{.Type}}</text>
+		<text x="{{.X}}" y="112" font-size="22" text-anchor="middle" font-weight="bold">{{.Time}}</text>
         {{end}}
+    </svg>`))
+
+// generateTideSVG draws today's highs and lows as a smooth curve for the tide
+// details and the SVG dashboard.
+func generateTideSVG(predictions []TidePrediction) template.HTML {
+	if len(predictions) == 0 {
+		return `
+    <svg width="600" height="125" viewBox="0 0 600 125">
+		<line x1="65" y1="54" x2="535" y2="54" stroke="black" stroke-width="2" stroke-dasharray="6 6" />
+		<text x="300" y="62" font-size="22" text-anchor="middle" font-weight="bold">Tide data unavailable</text>
     </svg>`
-
-	type Point struct {
-		X, Y float64
+	}
+	type point struct {
+		X, Y       float64
+		Type, Time string
 	}
 
-	type Label struct {
-		X, Y, TimeY float64
-		Type        string
-		Time        string
-	}
-
-	var points []Point
-	var labels []Label
-	buildPath := func(points []Point) string {
-		if len(points) == 0 {
-			return ""
-		}
-		if len(points) == 1 {
-			return fmt.Sprintf("M %.1f %.1f", points[0].X, points[0].Y)
-		}
-
-		var path strings.Builder
-		path.WriteString(fmt.Sprintf("M %.1f %.1f", points[0].X, points[0].Y))
-		for i := 1; i < len(points); i++ {
-			prev := points[i-1]
-			curr := points[i]
-			midX := prev.X + ((curr.X - prev.X) / 2)
-			path.WriteString(fmt.Sprintf(" C %.1f %.1f, %.1f %.1f, %.1f %.1f", midX, prev.Y, midX, curr.Y, curr.X, curr.Y))
-		}
-		return path.String()
-	}
-
-	// Find min/max heights for scaling
-	minHeight := predictions[0].Height
-	maxHeight := predictions[0].Height
+	minHeight, maxHeight := predictions[0].Height, predictions[0].Height
 	for _, p := range predictions {
-		if p.Height < minHeight {
-			minHeight = p.Height
-		}
-		if p.Height > maxHeight {
-			maxHeight = p.Height
-		}
+		minHeight, maxHeight = min(minHeight, p.Height), max(maxHeight, p.Height)
 	}
-
-	// Generate points and labels
+	var points []point
+	var path strings.Builder
 	for i, p := range predictions {
-		denom := float64(len(predictions) - 1)
 		x := 300.0
-		if denom > 0 {
-			x = 65 + float64(i)*(470.0/denom)
+		if len(predictions) > 1 {
+			x = 65 + float64(i)*(470.0/float64(len(predictions)-1))
 		}
 		scale := 1.0
 		if maxHeight != minHeight {
 			scale = (p.Height - minHeight) / (maxHeight - minHeight)
 		}
-		y := 54 - (scale * 30)
-		tideType := "LOW"
+		current := point{X: x, Y: 54 - (scale * 30), Type: "LOW", Time: p.Time}
 		if p.Type == "H" {
-			tideType = "HIGH"
+			current.Type = "HIGH"
 		}
-
-		points = append(points, Point{X: x, Y: y})
-		labels = append(labels, Label{
-			X:     x,
-			Y:     82,
-			TimeY: 112,
-			Type:  tideType,
-			Time:  p.Time,
-		})
+		if i == 0 {
+			fmt.Fprintf(&path, "M %.1f %.1f", current.X, current.Y)
+		} else {
+			prev := points[i-1]
+			midX := prev.X + ((current.X - prev.X) / 2)
+			fmt.Fprintf(&path, " C %.1f %.1f, %.1f %.1f, %.1f %.1f", midX, prev.Y, midX, current.Y, current.X, current.Y)
+		}
+		points = append(points, current)
 	}
 
-	// Render SVG
-	tmpl := template.Must(template.New("svg").Parse(svgTemplate))
 	var buf bytes.Buffer
-	err := tmpl.Execute(&buf, struct {
-		Points []Point
-		Labels []Label
+	if err := tideChartTmpl.Execute(&buf, struct {
+		Points []point
 		Path   string
-	}{
-		Points: points,
-		Labels: labels,
-		Path:   buildPath(points),
-	})
-	if err != nil {
-		return "", fmt.Errorf("error rendering SVG: %w", err)
+	}{points, path.String()}); err != nil {
+		return ""
 	}
-
-	return template.HTML(buf.String()), nil
-}
-
-func tideUnavailableSVG() template.HTML {
-	return template.HTML(`
-    <svg width="600" height="125" viewBox="0 0 600 125">
-		<line x1="65" y1="54" x2="535" y2="54" stroke="black" stroke-width="2" stroke-dasharray="6 6" />
-		<text x="300" y="62" font-size="22" text-anchor="middle" font-weight="bold">Tide data unavailable</text>
-    </svg>`)
+	return template.HTML(buf.String())
 }
